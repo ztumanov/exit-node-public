@@ -1,0 +1,2 @@
+[new_exit]
+replacement ansible_host=192.0.2.10 ansible_port=22

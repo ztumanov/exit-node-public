@@ -1,0 +1,60 @@
+- file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop: [/var/www/portal,/var/www/acme,/etc/letsencrypt/renewal-hooks/deploy]
+- copy:
+    dest: /var/www/portal/index.html
+    mode: '0644'
+    content: |
+      <!doctype html><html lang="en"><meta charset="utf-8"><title>Welcome</title>
+      <h1>{{ exit_domain }}</h1></html>
+- file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+- stat:
+    path: "/etc/letsencrypt/live/{{ exit_domain }}/fullchain.pem"
+  register: cert
+- template:
+    src: portal.conf.j2
+    dest: /etc/nginx/sites-enabled/portal.conf
+    mode: '0644'
+  vars:
+    tls_ready: "{{ cert.stat.exists }}"
+- command: nginx -t
+  changed_when: false
+- systemd_service:
+    name: nginx
+    enabled: true
+    state: started
+- systemd_service:
+    name: nginx
+    state: reloaded
+- copy:
+    dest: /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
+    mode: '0755'
+    content: |
+      #!/bin/sh
+      /usr/sbin/nginx -t && systemctl reload nginx
+- name: Request certificate via HTTP-01
+  command:
+    argv: [certbot,certonly,--non-interactive,--agree-tos,--email,"{{ acme_email }}",--webroot,-w,/var/www/acme,-d,"{{ exit_domain }}",--keep-until-expiring]
+  when: not cert.stat.exists
+- template:
+    src: portal.conf.j2
+    dest: /etc/nginx/sites-enabled/portal.conf
+    mode: '0644'
+  vars:
+    tls_ready: true
+- command: nginx -t
+  changed_when: false
+- systemd_service:
+    name: nginx
+    enabled: true
+    state: reloaded
+- systemd_service:
+    name: certbot.timer
+    enabled: true
+    state: started
+- command: "curl --noproxy '*' -fsS --resolve {{ exit_domain }}:8443:127.0.0.1 https://{{ exit_domain }}:8443/ -o /dev/null"
+  changed_when: false

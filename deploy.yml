@@ -1,0 +1,154 @@
+- name: Deploy exit on a clean server
+  hosts: new_exit
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [node.yml]
+  vars:
+    key_path: "{{ admin_key | expanduser }}"
+    tuning:
+      net.core.default_qdisc: fq
+      net.ipv4.tcp_congestion_control: bbr
+      net.ipv4.tcp_syncookies: 1
+  tasks:
+    - name: Confirm single destination before connecting
+      assert:
+        that:
+          - groups['new_exit'] | length == 1
+          - fresh_target | default('') == ansible_host
+          - ansible_host not in ['192.0.2.10',entry_ip]
+          - ansible_host not in protected_ips
+          - accept_acme_terms | bool
+          - not ansible_check_mode
+          - ansible_port | int == 22
+    - name: Validate addresses and DNS locally
+      delegate_to: localhost
+      become: false
+      command:
+        argv: ["{{ ansible_playbook_python }}","{{ playbook_dir }}/files/check.py","{{ fresh_target }}","{{ entry_ip }}","{{ exit_domain }}","{{ acme_email }}"]
+      changed_when: false
+    - set_fact:
+        admin_pub: "{{ lookup('file', key_path + '.pub') }}"
+    - assert:
+        that: admin_pub.startswith('ssh-ed25519 ')
+    - setup:
+    - assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.architecture == 'x86_64'
+          - fresh_target in ansible_facts.all_ipv4_addresses
+          - "ansible_facts.all_ipv4_addresses | intersect(protected_ips) | length == 0"
+    - stat:
+        path: /etc/exit-managed
+      register: managed
+    - name: Reject pre-existing deployment
+      shell: |
+        set -eu
+        for path in /etc/x-ui /usr/local/x-ui /etc/nginx/sites-enabled/portal.conf /home/exitadmin; do
+          if test -e "$path"; then echo "$path exists"; exit 1; fi
+        done
+        if ss -Hlnpt | grep -Eq ':(80|443|8443|25544) '; then exit 1; fi
+        if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then exit 1; fi
+      when: not managed.stat.exists
+      changed_when: false
+    - name: Pin deployment identity
+      copy:
+        dest: /etc/exit-managed
+        content: "{{ fresh_target }} {{ exit_domain }} {{ entry_ip }}\n"
+        force: false
+        mode: '0600'
+    - slurp:
+        src: /etc/exit-managed
+      register: pinned
+    - assert:
+        that: (pinned.content | b64decode).split() == [fresh_target,exit_domain,entry_ip]
+    - apt:
+        name: [sudo, ufw, ca-certificates, unattended-upgrades, fail2ban, curl, nginx, certbot, openssl, kmod, tar, gzip, iproute2, tzdata]
+        state: present
+        policy_rc_d: 101
+        update_cache: true
+        cache_valid_time: 3600
+    - user:
+        name: exitadmin
+        shell: /bin/bash
+        create_home: true
+    - file:
+        path: /home/exitadmin/.ssh
+        state: directory
+        owner: exitadmin
+        mode: '0700'
+    - copy:
+        content: "{{ admin_pub }}\n"
+        dest: /home/exitadmin/.ssh/authorized_keys
+        owner: exitadmin
+        force: false
+        mode: '0600'
+    - copy:
+        content: "exitadmin ALL=(ALL) NOPASSWD: ALL\n"
+        dest: /etc/sudoers.d/exitadmin
+        validate: /usr/sbin/visudo -cf %s
+        mode: '0440'
+    - name: Verify independent admin key and sudo before hardening
+      delegate_to: localhost
+      become: false
+      command:
+        argv: [ssh, -o, BatchMode=yes, -o, StrictHostKeyChecking=yes, -o, IdentitiesOnly=yes, -o, ControlMaster=no, -S, none, -i, "{{ key_path }}", "exitadmin@{{ fresh_target }}", sudo, -n, /usr/bin/true]
+      changed_when: false
+    - name: Apply firewall before starting services
+      shell: |
+        set -eu
+        if [ ! -f /etc/ufw/exit-ready ]; then
+          if LC_ALL=C ufw show added | grep -q "^ufw "; then echo "Existing UFW rules detected"; exit 1; fi
+          ufw default deny incoming
+          ufw default allow outgoing
+          ufw allow 22/tcp
+          ufw allow 80/tcp
+          ufw allow proto tcp from {{ entry_ip }} to any port 443
+          ufw --force enable
+          touch /etc/ufw/exit-ready
+          echo initialized
+        fi
+        LC_ALL=C ufw status | grep -q '^Status: active'
+      register: firewall
+      changed_when: "'initialized' in firewall.stdout"
+    - name: Load BBR
+      command: modprobe tcp_bbr
+      changed_when: false
+    - copy:
+        dest: /etc/modules-load.d/exit.conf
+        content: "tcp_bbr\nsch_fq\n"
+        mode: '0644'
+    - name: Check reviewed network settings
+      ansible.builtin.assert:
+        that:
+          - item.key is match('^net[.](core|ipv4)[.][a-z0-9_]+$')
+          - item.value | string is match('^([0-9 ]+|bbr|cubic|fq|fq_codel)$')
+      loop: "{{ tuning | dict2items }}"
+    - name: Inspect live values
+      ansible.builtin.command:
+        argv: [sysctl, -n, "{{ item.key }}"]
+      loop: "{{ tuning | dict2items }}"
+      register: current_sysctl
+      changed_when: false
+      check_mode: false
+    - name: Apply reviewed values only
+      ansible.builtin.command:
+        argv: [sysctl, -w, "{{ item.key }}={{ item.value }}"]
+      loop: "{{ tuning | dict2items }}"
+      loop_control:
+        index_var: idx
+      when: current_sysctl.results[idx].stdout.split() != (item.value | string).split()
+      changed_when: true
+    - name: Persist approved settings
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-zz-exit.conf
+        mode: '0644'
+        content: |
+          {% for key, value in tuning | dictsort %}
+          {{ key }} = {{ value }}
+          {% endfor %}
+      when: tuning | length > 0
+    - import_tasks: web.yml
+    - import_tasks: panel.yml
+    - import_tasks: secure.yml

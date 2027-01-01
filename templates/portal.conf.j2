@@ -1,0 +1,41 @@
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ exit_domain }};
+
+    location ^~ /.well-known/acme-challenge/ { root /var/www/acme; }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+{% if tls_ready %}
+server {
+ 
+    listen 127.0.0.1:8443 ssl http2;
+    server_name {{ exit_domain }};
+
+    root /var/www/portal;
+    index index.html;
+
+    ssl_certificate /etc/letsencrypt/live/{{ exit_domain }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ exit_domain }}/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+
+    location = /.well-known/security.txt {
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location ^~ /.well-known/acme-challenge/ { root /var/www/acme; }
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+{% endif %}

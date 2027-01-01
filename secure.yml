@@ -1,0 +1,82 @@
+- name: Configure DNS over TLS
+  when: enable_dot | bool
+  block:
+    - file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        mode: '0755'
+    - copy:
+        src: files/99-dot.conf
+        dest: /etc/systemd/resolved.conf.d/99-exit.conf
+        mode: '0644'
+    - systemd_service:
+        name: systemd-resolved
+        state: restarted
+        enabled: true
+    - command: resolvectl query --cache=no example.org
+      retries: 3
+      delay: 2
+      changed_when: false
+  rescue:
+    - file:
+        path: /etc/systemd/resolved.conf.d/99-exit.conf
+        state: absent
+    - systemd_service:
+        name: systemd-resolved
+        state: restarted
+    - fail:
+        msg: DNS over TLS unavailable. Check outbound TCP 853.
+- copy:
+    dest: /etc/fail2ban/jail.d/exit.local
+    mode: '0644'
+    content: |
+      [sshd]
+      enabled = true
+      backend = systemd
+      maxretry = 6
+      bantime = 1h
+- copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: '0644'
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+- systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [fail2ban,apt-daily.timer,apt-daily-upgrade.timer]
+- name: Restrict SSH only after successful key test
+  block:
+    - copy:
+        dest: /etc/ssh/sshd_config.d/00-exit.conf
+        mode: '0644'
+        content: |
+          PubkeyAuthentication yes
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          AuthenticationMethods publickey
+    - shell: |
+        set -eu
+        /usr/sbin/sshd -t
+        /usr/sbin/sshd -T | grep -qx 'permitrootlogin no'
+        /usr/sbin/sshd -T | grep -qx 'passwordauthentication no'
+      changed_when: false
+    - systemd_service:
+        name: ssh
+        state: reloaded
+    - delegate_to: localhost
+      become: false
+      command:
+        argv: [ssh, -o, BatchMode=yes, -o, StrictHostKeyChecking=yes, -o, IdentitiesOnly=yes, -S, none, -i, "{{ key_path }}", "exitadmin@{{ fresh_target }}", sudo, -n, /usr/bin/true]
+      changed_when: false
+  rescue:
+    - file:
+        path: /etc/ssh/sshd_config.d/00-exit.conf
+        state: absent
+    - systemd_service:
+        name: ssh
+        state: reloaded
+    - fail:
+        msg: SSH validation failed. Check access from provider console.

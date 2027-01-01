@@ -1,0 +1,9 @@
+# Обязательные параметры
+exit_domain: ""
+entry_ip: ""
+acme_email: ""
+accept_acme_terms: false
+# Путь к приватному ключу на контроллере. Рядом нужен файл с суффиксом .pub
+admin_key: "~/.ssh/id_ed25519"
+enable_dot: true
+protected_ips: []  # Добавьте IP действующих серверов в локальный node.yml

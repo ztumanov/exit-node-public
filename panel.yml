@@ -1,0 +1,60 @@
+- name: Fetch pinned upstream panel and bundled Xray
+  get_url:
+    url: https://github.com/MHSanaei/3x-ui/releases/download/v3.13.5/x-ui-linux-amd64.tar.gz
+    dest: /var/cache/exit-3.13.5.tar.gz
+    checksum: sha256:580cb7efc0e9924b4178216aad043a491cc3fd6ca9020ce2f8db38f1ee883543
+    mode: '0600'
+    timeout: 120
+- unarchive:
+    src: /var/cache/exit-3.13.5.tar.gz
+    remote_src: true
+    dest: /usr/local
+    owner: root
+    group: root
+    creates: /usr/local/x-ui/x-ui.service.debian
+- file:
+    state: directory
+    path: "{{ item }}"
+    mode: '0700'
+  loop: [/etc/x-ui,/var/log/x-ui,/usr/local/x-ui]
+- copy:
+    src: /usr/local/x-ui/x-ui.service.debian
+    remote_src: true
+    dest: /etc/systemd/system/x-ui.service
+    mode: '0644'
+- copy:
+    src: exit.py
+    dest: /usr/local/sbin/exit-node.py
+    mode: '0700'
+- name: Initialize private panel and new credentials
+  command: "python3 /usr/local/sbin/exit-node.py init {{ exit_domain }}"
+  args:
+    chdir: /usr/local/x-ui
+  register: init_result
+  changed_when: "'initialized' in init_result.stdout"
+  no_log: true
+- systemd_service:
+    name: x-ui
+    enabled: true
+    daemon_reload: true
+    state: started
+- wait_for:
+    host: 127.0.0.1
+    port: 25544
+    timeout: 35
+- name: Provision and verify single REALITY inbound
+  command: python3 /usr/local/sbin/exit-node.py apply
+  register: result
+  changed_when: "'created' in result.stdout"
+  no_log: true
+- wait_for:
+    host: 127.0.0.1
+    port: 443
+    timeout: 45
+- name: Verify local panel, no subscription listener and Xray
+  shell: |
+    set -eu
+    ss -lntpH | grep '127.0.0.1:25544 ' | grep -q x-ui
+    if ss -lntpH | grep x-ui | grep -v '127.0.0.1:25544 '; then exit 1; fi
+    ss -lntpH | grep ':443 ' | grep -q xray
+  changed_when: false

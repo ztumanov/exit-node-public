@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ $# != 2 || ! $2 =~ ^[0-9.]+$ ]]; then echo "Usage: ./run bootstrap|repeat IPv4"; exit 2; fi
+case "$1" in
+ bootstrap) user=root ;;
+ repeat) user=exitadmin ;;
+ *) exit 2 ;;
+esac
+test -f inventory || { echo "Copy inventory.example to inventory and edit it"; exit 1; }
+test -f node.yml || { echo "Copy node.example.yml to node.yml and edit it"; exit 1; }
+if [[ -x ../../work/env/bin/ansible-playbook ]]; then
+ export PATH="$PWD/../../work/env/bin:$PATH"
+ export ANSIBLE_HOME="$PWD/../../work/ansible"
+elif [[ -x .venv/bin/ansible-playbook ]]; then
+ export PATH="$PWD/.venv/bin:$PATH"
+fi
+export ANSIBLE_HOST_KEY_CHECKING=True
+key=$(python3 -c 'import os,yaml;print(os.path.expanduser(yaml.safe_load(open("node.yml"))["admin_key"]))')
+test -f "$key.pub" && test -f "$key" || { echo "Missing key pair: $key"; exit 1; }
+exec ansible-playbook -i inventory deploy.yml -u "$user" --private-key "$key" -e "fresh_target=$2"
